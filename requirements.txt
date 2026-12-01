@@ -1,0 +1,9 @@
+# Ring try-on - Python 3.10 (versions this was tested with)
+opencv-python>=4.10        # tested with 4.12
+mediapipe>=0.10            # tested with 1.0.1
+numpy>=1.26                # tested with 2.2.6
+trimesh>=4.0               # loads the ring models (GLB / glTF / OBJ); tested with 5.2.2
+fast-simplification>=0.1   # simplifies very heavy ring models on first load; tested with 0.2.0
+moderngl>=5.8              # 3D ring rendering (needs OpenGL 3.3); tested with 5.13
+gradio>=6.0                # app.py, the browser / phone UI; tested with 6.14
+cryptography>=41           # app.py: self-signed HTTPS certificate (phones need HTTPS for the camera)

@@ -1,0 +1,154 @@
+{
+ "models": [
+  {
+   "source": "diamond_ring.glb",
+   "stamp": "1-1796021619-69469300",
+   "id": "diamond-ring",
+   "name": "Diamond ring",
+   "credit": "Diamond Ring by PolyDavid (CC-BY-4.0)",
+   "bin": "diamond-ring.bin",
+   "thumb": "diamond-ring.png",
+   "extent": 1.7828,
+   "outer_radius": 1.183,
+   "half_width": 0.1814,
+   "has_head": true,
+   "faces": 152717,
+   "parts": [
+    {
+     "name": "Diamond_03",
+     "kind": "gem",
+     "color": [
+      1.0,
+      1.0,
+      1.0
+     ],
+     "metallic": 0.0,
+     "roughness": 0.0,
+     "vertices": 1377,
+     "indices": 8154,
+     "pos": 0,
+     "nrm": 16524,
+     "idx": 20656,
+     "index_bytes": 2
+    },
+    {
+     "name": "Silver_metal",
+     "kind": "metal",
+     "color": [
+      0.5631,
+      0.5631,
+      0.5631
+     ],
+     "metallic": 1.0,
+     "roughness": 0.179,
+     "vertices": 79418,
+     "indices": 449997,
+     "pos": 36964,
+     "nrm": 989980,
+     "idx": 1228236,
+     "index_bytes": 4
+    }
+   ]
+  },
+  {
+   "source": "model.obj",
+   "stamp": "1-1453209852-113605",
+   "id": "model",
+   "name": "Plain band",
+   "credit": "",
+   "bin": "model.bin",
+   "thumb": "model.png",
+   "extent": 1.0968,
+   "outer_radius": 1.0956,
+   "half_width": 0.2593,
+   "has_head": false,
+   "faces": 1056,
+   "parts": [
+    {
+     "name": "material_0",
+     "kind": "metal",
+     "color": [
+      1.0,
+      0.766,
+      0.336
+     ],
+     "metallic": 1.0,
+     "roughness": 0.18,
+     "vertices": 792,
+     "indices": 3168,
+     "pos": 0,
+     "nrm": 9504,
+     "idx": 11880,
+     "index_bytes": 2
+    }
+   ]
+  },
+  {
+   "source": "rose_quartz-encrusted_gold_ring.glb",
+   "stamp": "1-1796021655-4542048",
+   "id": "rose-quartz-encrusted-gold-ring",
+   "name": "Rose quartz encrusted gold ring",
+   "credit": "Rose Quartz-Encrusted Gold Ring by JongKingFang (CC-BY-4.0)",
+   "bin": "rose-quartz-encrusted-gold-ring.bin",
+   "thumb": "rose-quartz-encrusted-gold-ring.png",
+   "extent": 1.704,
+   "outer_radius": 1.1552,
+   "half_width": 0.2366,
+   "has_head": true,
+   "faces": 125898,
+   "parts": [
+    {
+     "name": "Diamond.001",
+     "kind": "gem",
+     "color": [
+      0.9294,
+      0.5922,
+      0.5843
+     ],
+     "metallic": 0.0,
+     "roughness": 0.25,
+     "vertices": 3864,
+     "indices": 22896,
+     "pos": 0,
+     "nrm": 46368,
+     "idx": 57960,
+     "index_bytes": 2
+    },
+    {
+     "name": "Diamond",
+     "kind": "gem",
+     "color": [
+      0.9294,
+      0.5922,
+      0.5843
+     ],
+     "metallic": 0.0,
+     "roughness": 0.25,
+     "vertices": 161,
+     "indices": 954,
+     "pos": 103752,
+     "nrm": 105684,
+     "idx": 106168,
+     "index_bytes": 2
+    },
+    {
+     "name": "Yellow_Gold-18k",
+     "kind": "metal",
+     "color": [
+      0.9608,
+      0.8745,
+      0.5686
+     ],
+     "metallic": 1.0,
+     "roughness": 0.062,
+     "vertices": 136705,
+     "indices": 353844,
+     "pos": 108076,
+     "nrm": 1748536,
+     "idx": 2158652,
+     "index_bytes": 4
+    }
+   ]
+  }
+ ]
+}

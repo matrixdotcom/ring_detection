@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0e0c0a">
+<title>Ring Try-On</title>
+<link rel="icon" href="data:,">
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600&family=Inter:wght@400;500;600&display=swap">
+<style>
+/*
+VOICE   quiet jewellery counter: the hand and the ring are the show, controls stay low and dark
+IDEA    a jeweller's tray under a mirror: the camera fills the screen, the tray slides in below
+PICTURE the live camera with the 3D ring, edge to edge
+COLOUR  near-black velvet, champagne gold accent, warm ivory text
+TYPE    Cormorant Garamond for the name, Inter for everything you tap
+*/
+:root{--velvet:#0e0c0a;--tray:rgba(16,13,11,.82);--line:rgba(244,236,222,.14);--ivory:#f4ecdf;--muted:#b9ad9b;
+  --gold:#d8b26a;--gold-ink:#1d1608;--danger:#ff9d8a;color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;background:var(--velvet);color:var(--ivory);
+  font:15px/1.45 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden;-webkit-tap-highlight-color:transparent}
+button,input{font:inherit;color:inherit}
+.stage{position:fixed;inset:0;background:#000}
+.stage video,.stage canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.stage.mirror video,.stage.mirror canvas{transform:scaleX(-1)}
+#gl{transition:opacity .18s}
+.top{position:fixed;left:0;right:0;top:0;display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:calc(env(safe-area-inset-top) + 10px) 16px 10px;background:linear-gradient(#000a,#0000);pointer-events:none}
+.brand{font:600 22px/1 "Cormorant Garamond",Georgia,serif;letter-spacing:.01em}
+.pill{font-size:13px;padding:6px 11px;border-radius:99px;background:#0009;border:1px solid var(--line);
+  max-width:62vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pill.warn{color:var(--gold)}
+.panel{position:fixed;left:0;right:0;bottom:0;margin:0 auto;max-width:600px;background:var(--tray);
+  -webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border:1px solid var(--line);border-bottom:0;
+  border-radius:20px 20px 0 0;padding:12px 14px calc(env(safe-area-inset-bottom) + 12px);display:grid;gap:10px}
+.rings{display:flex;gap:10px;overflow-x:auto;scroll-snap-type:x mandatory;padding:2px 2px 4px;scrollbar-width:none}
+.rings::-webkit-scrollbar{display:none}
+.ring{flex:none;scroll-snap-align:start;width:76px;display:grid;gap:4px;justify-items:center;background:none;border:0;padding:0;cursor:pointer}
+.ring .tile{width:76px;height:76px;border-radius:14px;background:#f6f1e8;display:grid;place-items:center;overflow:hidden;
+  border:2px solid transparent}
+.ring img{width:100%;height:100%;object-fit:contain}
+.ring .tile.none{font:600 22px/1 "Cormorant Garamond",serif;color:#5b4f3d}
+.ring span{font-size:12px;color:var(--muted);max-width:76px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ring[aria-pressed=true] .tile{border-color:var(--gold);box-shadow:0 0 0 3px #d8b26a33}
+.ring[aria-pressed=true] span{color:var(--ivory)}
+.credit{font-size:12px;color:var(--muted);margin-top:-4px}
+.row{display:flex;gap:8px;overflow-x:auto;scrollbar-width:none}
+.row::-webkit-scrollbar{display:none}
+.chip{flex:none;display:inline-flex;align-items:center;gap:7px;min-height:36px;padding:0 12px;border-radius:99px;
+  border:1px solid var(--line);background:#ffffff0a;cursor:pointer;font-size:13px}
+.chip[aria-checked=true]{border-color:var(--gold);background:#d8b26a22;color:#fff}
+.dot{width:16px;height:16px;border-radius:50%;box-shadow:inset 0 -3px 5px #0005,inset 0 2px 3px #fff8}
+.slider{display:grid;grid-template-columns:5.5em 1fr 3.2em;align-items:center;gap:10px;font-size:13px;color:var(--muted)}
+.slider output{text-align:right;color:var(--ivory);font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;accent-color:var(--gold);height:28px}
+.adjust{display:contents}.panel.compact .adjust{display:none}
+details.more summary{cursor:pointer;color:var(--muted);font-size:13px;list-style:none;padding:2px 0}
+details.more summary::before{content:"+ ";color:var(--gold)}
+details.more[open] summary::before{content:"\2013 "}
+details.more>div{display:grid;gap:8px;padding-top:8px}
+.check{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--muted)}
+.check input{width:18px;height:18px;accent-color:var(--gold)}
+.actions{display:flex;gap:10px}
+.btn{min-height:46px;padding:0 18px;border-radius:14px;border:1px solid var(--line);background:#ffffff10;cursor:pointer;
+  font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:8px}
+.btn.gold{background:var(--gold);color:var(--gold-ink);border-color:var(--gold);flex:1}
+.btn:focus-visible,.chip:focus-visible,.ring:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+.btn[disabled]{opacity:.55;cursor:default}
+.btn svg{width:20px;height:20px}
+.intro{position:fixed;inset:0;display:grid;place-items:center;padding:24px;
+  background:radial-gradient(120% 80% at 50% 20%,#2a2117 0%,var(--velvet) 60%)}
+.card{max-width:420px;display:grid;gap:14px;text-align:center}
+.card h1{font:600 clamp(34px,8vw,48px)/1.05 "Cormorant Garamond",Georgia,serif;margin:0;text-wrap:balance}
+.card p{margin:0;color:var(--muted)}
+.btn.big{min-height:54px;font-size:16px}
+.error{color:var(--danger)!important;text-align:left;background:#ff9d8a14;border:1px solid #ff9d8a40;border-radius:12px;padding:10px 12px}
+.fine{font-size:12px}
+.shot{position:fixed;inset:0;background:#000e;display:grid;grid-template-rows:1fr auto;gap:12px;
+  padding:calc(env(safe-area-inset-top) + 12px) 14px calc(env(safe-area-inset-bottom) + 14px)}
+.shot img{width:100%;height:100%;object-fit:contain;min-height:0}
+#dbg{pointer-events:none}
+[hidden]{display:none!important}
+@media (min-width:900px){#adjust{display:none}.panel{right:20px;left:auto;bottom:20px;border-radius:20px;border-bottom:1px solid var(--line);width:380px}}
+@media (prefers-reduced-motion:reduce){#gl{transition:none}}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+            "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<main id="stage" class="stage">
+  <video id="video" playsinline webkit-playsinline muted autoplay></video>
+  <canvas id="gl"></canvas>
+  <canvas id="dbg" hidden></canvas>
+</main>
+
+<header class="top">
+  <div class="brand">Ring Try-On</div>
+  <div id="status" class="pill">Getting ready…</div>
+</header>
+
+<section id="panel" class="panel" hidden aria-label="Ring controls">
+  <div id="rings" class="rings" aria-label="Rings"></div>
+  <div id="credit" class="credit"></div>
+  <div class="adjust">
+  <div id="metals" class="row" role="radiogroup" aria-label="Metal"></div>
+  <div id="fingers" class="row" role="radiogroup" aria-label="Finger"></div>
+  <label class="slider">Ring size <input id="size" type="range" min="70" max="140" step="1" value="100"><output id="sizeOut">100%</output></label>
+  <details class="more"><summary>More fit options</summary>
+    <div>
+      <label class="slider">Position <input id="pos" type="range" min="30" max="90" step="1" value="69"><output id="posOut">0.69</output></label>
+      <label class="check"><input id="mirror" type="checkbox"> Mirror the view</label>
+      <label class="check"><input id="debug" type="checkbox"> Show hand points</label>
+    </div>
+  </details>
+  </div>
+  <div class="actions">
+    <button id="flip" class="btn" type="button" aria-label="Switch camera">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><path d="M9.5 13a2.6 2.6 0 0 1 4.6-1.6M14.5 13a2.6 2.6 0 0 1-4.6 1.6"/><path d="M14.4 10.2v1.4H13M9.6 15.8v-1.4H11"/></svg>
+      Camera</button>
+    <button id="adjust" class="btn" type="button" aria-expanded="true">Adjust</button>
+    <button id="shoot" class="btn gold" type="button">Take photo</button>
+  </div>
+</section>
+
+<div id="intro" class="intro">
+  <div class="card">
+    <h1>Try a ring on</h1>
+    <p>Point the camera at the back of your hand with the fingers spread. The hand tracking and the 3D ring run on this device.</p>
+    <button id="start" class="btn gold big" type="button" disabled>Loading…</button>
+    <p id="error" class="error" hidden></p>
+    <p class="fine">Allow the camera when the browser asks.</p>
+  </div>
+</div>
+
+<div id="shot" class="shot" hidden>
+  <img id="shotImg" alt="Photo of the hand wearing the ring">
+  <div class="actions">
+    <button id="shotSave" class="btn gold" type="button">Save or share</button>
+    <button id="shotClose" class="btn" type="button">Close</button>
+  </div>
+</div>
+
+<script>
+  // The page needs import maps (Safari 16.4+ / iOS 16.4+, Chrome 89+): say so instead of staying blank.
+  if (!(window.HTMLScriptElement && HTMLScriptElement.supports && HTMLScriptElement.supports('importmap'))) {
+    var e = document.getElementById('error'), s = document.getElementById('start');
+    e.textContent = 'This browser is too old for the try-on. Update iOS (16.4 or newer) or use the latest Chrome or Safari.';
+    e.hidden = false; s.textContent = 'Browser not supported';
+  }
+</script>
+<script type="module" src="tryon.js"></script>
+</body>
+</html>

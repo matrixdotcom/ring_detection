@@ -1,9 +1,17 @@
 """
-Ring try-on prototype: detect the hand and fingers with MediaPipe and draw a ring with cv2.line.
+Ring try-on: detect the hand and fingers with MediaPipe and put a 3D ring model on a finger.
 
-The ring is modelled as a 3D band around the finger: only the half facing the camera is drawn
-(the other half is behind the finger), and any part covered by another finger or the palm is
-hidden, so the ring disappears when the finger it is on can't be seen.
+The ring models in ring_models/ (GLB, glTF, OBJ) are rendered with OpenGL (ring_render.py): the
+model sits on the finger with its stone on the back of the finger, the half of the band behind
+the finger is hidden, and so is any part covered by another finger or the palm, so the ring
+disappears when the finger it is on can't be seen. Without OpenGL 3.3 (or with --model lines) the
+ring is a band drawn with cv2.line, as in the first prototype.
+
+The ring's place is taken from the frame it is drawn on: this frame's landmarks and, when they
+can be measured, this frame's finger edges, smoothed by a speed-adaptive filter - so it stays on
+the finger while the hand moves (testdata/prototype/motion_test.py measures this).
+
+For a browser / phone front end see app.py.
 
 Edge snapping (finger_fit.py) measures the finger's real outline at the ring in every frame, so
 the ring takes the finger's actual width, centre line and direction instead of trusting the
@@ -12,6 +20,8 @@ moves toward or away from the camera.
 
 Controls (keys, and sliders in the "Ring Controls" window):
     1..5   select finger (thumb, index, middle, ring, pinky) - default: ring
+    m      next ring model (the last one is the flat line ring)
+    c      next metal colour for the ring's metal parts (as designed, yellow/rose/white gold, ...)
     [ ]    move the ring towards the knuckle / towards the next joint
     - =    make the ring smaller / bigger
     e      edge snapping on/off
@@ -26,8 +36,9 @@ Usage:
     python main.py                                         # auto-detect camera (asks if several)
     python main.py --list-cameras                          # show which camera indices work
     python main.py --source 1                              # camera index 1
-    python main.py --source http://192.168.1.5:8080/video --rotate 90   # phone camera over Wi-Fi
+    python main.py --source http://192.168.1.5:8080/video  # phone camera over Wi-Fi (turned upright)
     python main.py --source a.mp4 --no-mirror              # video file
+    python main.py --model rose --metal white-gold         # a ring from ring_models/, in white gold
 
 Run `python main.py -h` for all options.
 """
@@ -50,8 +61,10 @@ from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision
 
 import finger_fit
+import ring_model
 
 MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hand_landmarker.task")
+RING_MODELS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ring_models")
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
              "hand_landmarker/float16/latest/hand_landmarker.task")
 CAPTURE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "captures")
@@ -73,6 +86,7 @@ FINGER_KEYS = {ord("1"): "Thumb", ord("2"): "Index", ord("3"): "Middle",
                ord("4"): "Ring", ord("5"): "Pinky"}
 SWAP_HANDS = {"Left": "Right", "Right": "Left"}
 ROTATIONS = {90: cv.ROTATE_90_CLOCKWISE, 180: cv.ROTATE_180, 270: cv.ROTATE_90_COUNTERCLOCKWISE}
+PHONE_ROTATION = 90  # phone apps stream landscape frames; this turns a phone held upright the right way up
 
 # The hand as capsules around its bones: (joint, joint, radius as a fraction of the spacing
 # between neighbouring knuckles). Gives the ring its size and hides whatever is behind a bone.
@@ -106,12 +120,18 @@ OCCLUSION_MARGIN = 0.2  # depth tolerance (fraction of knuckle spacing) before a
 # gap stops it blinking when a finger hovers at the edge of covering it).
 HIDE_BELOW, SHOW_ABOVE = 0.4, 0.7
 TRACK_GRACE_S = 0.5     # keep a hand's smoothing/label/fade through detection dropouts this long
+# The ring's pose (centre, axis angle, width) is smoothed by its own One Euro filter: cutoff (Hz) =
+# POSE_MIN_CUTOFF + POSE_BETA x speed (px/s), so it is steady while the hand rests and keeps up
+# with it while it moves (tuned with testdata/prototype/motion_test.py).
+POSE_MIN_CUTOFF = 0.6
+POSE_BETA = 0.12
+BLUR_EXPOSURE_S = 1 / 60  # motion blur of the 3D ring: the smear a camera exposure this long makes
 
 MAX_CAMERA_INDEX = 6           # camera indices probed by auto-detect and --list-cameras
 STREAM_TIMEOUT_MS = 5000       # give up on an unreachable or stalled phone stream after this
 MAX_FRAME_SIZE = (1280, 960)   # larger frames (e.g. 1080p phone streams) are scaled down
 HOLD = object()  # "edge measurement skipped this frame, keep the current fit"
-KEYS_HELP = "1-5 finger  [ ] move  - = size  e snap  f fill  r rotate  h L/R  d debug  s save  q quit"
+KEYS_HELP = "1-5 finger  m model  c metal  [ ] move  - = size  e snap  f fill  r rotate  h L/R  d debug  s save  q quit"
 VIEW_HINT = "Move your hand back - keep your whole hand in view"
 
 
@@ -144,6 +164,38 @@ class OneEuroFilter:
         x_hat = a * x + (1 - a) * self.x_prev
         self.x_prev, self.dx_prev, self.t_prev = x_hat, dx_hat, t
         return x_hat
+
+
+class PoseFilter:
+    """One Euro filter for the ring's pose: centre (px), axis angle (rad) and width (px). One
+    speed drives all of them - the fastest of the centre's motion and the axis turning or the width
+    changing, as px/s at the finger's edge - so the ring is held steady while the hand rests and
+    follows it with little lag while it moves. The width is smoothed twice as hard (it only changes
+    when the hand moves toward or away from the camera)."""
+
+    def __init__(self, min_cutoff=POSE_MIN_CUTOFF, beta=POSE_BETA, d_cutoff=1.0):
+        self.min_cutoff, self.beta, self.d_cutoff = min_cutoff, beta, d_cutoff
+        self.x = self.dx = self.t = None
+        self.velocity = np.zeros(2)   # centre, px/s
+
+    def __call__(self, centre, angle, width, t):
+        x = np.array([centre[0], centre[1], angle, math.log(max(width, 1e-3))])
+        if self.x is None:
+            self.x, self.dx, self.t = x, np.zeros(4), t
+            return x[0], x[1], x[2], width
+        x[2] = self.x[2] + (x[2] - self.x[2] + math.pi) % (2 * math.pi) - math.pi   # unwrap the angle
+        dt = max(t - self.t, 1e-3)
+        a_d = OneEuroFilter._alpha(self.d_cutoff, dt)
+        self.dx = a_d * (x - self.x) / dt + (1 - a_d) * self.dx
+        edge = math.exp(self.x[3])
+        speed = max(math.hypot(self.dx[0], self.dx[1]), abs(self.dx[2]) * edge, abs(self.dx[3]) * edge)
+        cutoff = self.min_cutoff + self.beta * speed
+        a = OneEuroFilter._alpha(cutoff, dt)
+        a_w = OneEuroFilter._alpha(0.5 * cutoff, dt)
+        self.x = self.x + np.array([a, a, a, a_w]) * (x - self.x)
+        self.t = t
+        self.velocity = self.dx[:2].copy()
+        return self.x[0], self.x[1], self.x[2], math.exp(self.x[3])
 
 
 def ensure_model():
@@ -396,6 +448,9 @@ class HandTrack:
         self.frames = 0     # frames this hand has been processed in
         self.last_fit = None  # latest edge measurement (for debug and snapshots)
         self.fit_used = False  # whether that measurement was confident enough to use
+        self.pose_filter = PoseFilter()
+        self.p_right_img = None  # smoothed "right hand as seen in the image" (MediaPipe's own label)
+        self.right_img = None
 
     def vote(self, p_right):
         """Average MediaPipe's per-frame handedness and only switch on a clear majority, so the
@@ -404,6 +459,14 @@ class HandTrack:
         if self.label is None or abs(self.p_right - 0.5) > 0.1:
             self.label = "Right" if self.p_right >= 0.5 else "Left"
         return self.label
+
+    def vote_image(self, p_right):
+        """The same vote on MediaPipe's label as given (no mirroring): it decides which side of the
+        hand is the palm, and so which side of the finger the ring's stone goes on."""
+        self.p_right_img = p_right if self.p_right_img is None else 0.75 * self.p_right_img + 0.25 * p_right
+        if self.right_img is None or abs(self.p_right_img - 0.5) > 0.1:
+            self.right_img = self.p_right_img >= 0.5
+        return self.right_img
 
 
 class RingTracker:
@@ -422,8 +485,28 @@ class RingTracker:
         self.debug = False
         self.mirrored = mirrored  # whether frames passed to process() are flipped horizontally
         self.swap_hands = swap_hands
+        self.model = None         # ring_model.RingModel drawn in 3D; None draws the classic line ring
+        self.metal = None         # metal colour preset (ring_model.METALS) for the model's metal parts
+        self.show_label = True    # "Left hand - Ring finger" next to the wrist
+        self.measure_every = 1    # measure the finger's edges every n-th frame while the hand is still
+        self.renderer = None
         self._t0 = None
         self._last_ts = -1
+
+    def set_model(self, model):
+        """Draw `model` (a RingModel or a model file path) in 3D, or None for the line ring.
+        Returns False, and keeps the line ring, when 3D rendering is not available."""
+        if model is None:
+            self.model = None
+            return True
+        if isinstance(model, str):
+            model = ring_model.load_ring_model(model)
+        self.renderer = get_renderer()
+        if self.renderer is None:
+            self.model = None
+            return False
+        self.model = model
+        return True
 
     def reset(self):
         """Start over with a fresh detector and no tracked hands (e.g. after rotating)."""
@@ -457,6 +540,7 @@ class RingTracker:
                 track = self.tracks[k]
                 if t - track.last_seen > 0.2:  # back after a dropout: don't smooth across the gap
                     track.filter = OneEuroFilter()
+                    track.pose_filter = PoseFilter()
                 track.wrist, track.last_seen = pts[0, :2], t
             tracks.append(track)
         self.tracks = tracks + [tr for k, tr in enumerate(self.tracks)
@@ -466,12 +550,14 @@ class RingTracker:
     def _measure(self, frame, pts, track):
         """The selected finger's outline at the ring, measured in the image (edge snapping); None
         when snapping is off or the ring was mostly covered in the previous frame, HOLD on frames
-        that skip the measurement (every 2nd frame once the fit has settled: it is smoothed anyway,
-        and this halves the ~4 ms it costs)."""
+        that skip the measurement: with `measure_every` 2, every 2nd frame once the fit has settled
+        and the hand is still (it halves the ~4 ms it costs). The default measures every frame: the
+        ring is placed on the edges found in the frame it is drawn on, so it doesn't lag."""
         track.frames += 1
         if not self.snap or track.seen < 0.6:
             return None
-        if track.frames > 10 and track.frames % 2:
+        still = math.hypot(*track.pose_filter.velocity) < 60  # px/s
+        if self.measure_every > 1 and still and track.frames > 10 and track.frames % self.measure_every:
             return HOLD
         base, nxt, _ = FINGERS[self.finger]
         unit = knuckle_spacing(pts)
@@ -533,6 +619,72 @@ class RingTracker:
             return predicted, 0.0, 0.0
         return predicted * math.exp(track.size_corr), track.offset, track.angle
 
+    def _ring_pose(self, raw_pts, pts, track, fit, width, offset, angle, radius, half_band, t):
+        """The ring's 3D frame for this frame (see ring_pose), and the hand moved onto it.
+
+        Its place in the image comes from this frame's raw landmarks and, when the finger's edges
+        were measured in this frame, from those edges themselves (the ring sits where the finger
+        is, not where smoothed landmarks were a moment ago); a One Euro filter on the ring's
+        centre, axis angle and width then removes the jitter. Depth and tilt toward the camera
+        come from the smoothed landmarks. Returns (pose, hand), where `hand` is the smoothed
+        landmarks shifted onto the ring, for occlusion and drawing, or (None, pts)."""
+        base, nxt, _ = FINGERS[self.finger]
+        bone = raw_pts[nxt, :2] - raw_pts[base, :2]
+        length = float(np.linalg.norm(bone))
+        if length < 1e-6:
+            return None, pts
+        a = bone / length
+        n = np.array([a[1], -a[0]])  # finger_fit's offset direction (= u in ring_pose)
+        centre = raw_pts[base, :2] + self.position * bone
+        phi = math.atan2(a[1], a[0])
+        if fit is not None:
+            # measured in this frame: trust the edges as far as their confidence goes, the
+            # running fit (relative to the landmarks) for the rest
+            wgt = min(1.0, fit["confidence"])
+            centre = centre + (wgt * fit["centre_offset_px"] + (1 - wgt) * offset * width) * n
+            phi += wgt * -math.radians(fit["axis_angle_deg"]) + (1 - wgt) * angle
+        else:                 # the latest fit, relative to the landmarks (decays without one)
+            centre = centre + offset * width * n
+            phi += angle
+        cx, cy, phi, width_f = track.pose_filter(centre, phi, width, t)
+        scale = width_f / max(width, 1e-6)
+        sb = pts[nxt] - pts[base]   # smoothed bone: depth and tilt
+        lean = sb[2] / max(float(np.linalg.norm(sb[:2])), 1e-6)
+        d = np.array([math.cos(phi), math.sin(phi), lean])
+        d /= np.linalg.norm(d)
+        z = pts[base, 2] + self.position * sb[2]
+        u = in_plane(d)
+        smoothed_ring = pts[base] + self.position * sb
+        hand = pts + (np.array([cx, cy, z]) - smoothed_ring)   # the hand, moved onto the ring
+        unit = width_f / (2 * BONE_RADIUS[(base, nxt)])
+        pose = {"centre": np.array([cx, cy, z]), "d": d, "u": u, "v": np.cross(d, u),
+                "radius": radius * scale, "half_band": half_band * scale, "unit": unit,
+                "bone": (base, nxt), "width": width_f}
+        return pose, hand
+
+    def _dorsal(self, pts, d, right_img):
+        """Unit vector perpendicular to the finger axis d, out of the back of the hand: where the
+        ring's stone goes. With the hand as seen in the image, MediaPipe's handedness tells which
+        side of the knuckle plane is the palm."""
+        normal = np.cross(pts[5] - pts[0], pts[17] - pts[0])
+        dorsal = -normal if right_img else normal
+        w = dorsal - (dorsal @ d) * d
+        nw = float(np.linalg.norm(w))
+        if nw < 1e-6:
+            w = np.cross(d, in_plane(d))
+            nw = float(np.linalg.norm(w))
+        return w / nw
+
+    def _occluders(self, hand, unit):
+        """Bones (as capsules a, b, radius) that can hide the ring: all but the ring's own bone and
+        those meeting at its knuckle, pushed back by the occlusion margin."""
+        base, nxt, _ = FINGERS[self.finger]
+        keep = (BONE_A != base) & (BONE_B != base) & ~((BONE_A == base) & (BONE_B == nxt))
+        a, b = hand[BONE_A[keep]].copy(), hand[BONE_B[keep]].copy()
+        a[:, 2] += OCCLUSION_MARGIN * unit
+        b[:, 2] += OCCLUSION_MARGIN * unit
+        return np.column_stack([a, b, BONE_R[keep] * unit])
+
     def process(self, frame, t=None):
         """Detect hands in `frame` (BGR), draw the ring on it in place and return per-hand info.
         t: frame time in seconds (default: now); fixed steps make offline replays repeatable."""
@@ -559,22 +711,25 @@ class RingTracker:
             raw = category.category_name
             name = SWAP_HANDS.get(raw, raw) if self.mirrored != self.swap_hands else raw
             label = track.vote(category.score if name == "Right" else 1.0 - category.score)
+            right_img = track.vote_image(category.score if raw == "Right" else 1.0 - category.score)
             # With the hand as it appears in the image, the palm normal tells palm from back.
             normal = np.cross(pts[5] - pts[0], pts[17] - pts[0])
-            palm = (normal[2] < 0) == (raw == "Right")
+            palm = bool((normal[2] < 0) == right_img)
             facing = abs(normal[2]) >= 0.6 * np.linalg.norm(normal)  # palm or back toward the camera
             in_view = hand_in_view(raw_pts, w, h)
 
             width, offset, angle = self._fit_ring(track, fit, knuckle_spacing(pts), in_view, facing, t)
+            fresh = fit if (fit is not None and fit is not HOLD and track.fit_used and self.snap) else None
             # The inner surface sits on the skin (plus clearance); the band shows its thickness
             # past the finger's edges, like a real ring (less the ~1.5 px its strokes add).
-            radius = 0.5 * width * (1 + self.clearance) * self.size + BAND_THICKNESS * width - 1.5
-            # Size the hand's capsules from the fitted finger too: with the hand cut off by the frame
-            # edge the knuckle spacing is off, and too-fat neighbours would hide a visible ring.
-            unit = width / (2 * BONE_RADIUS[FINGERS[self.finger][:2]])
-            pose = ring_pose(pts, self.finger, self.position, radius, 0.5 * self.band_width * width,
-                             offset * width, angle, unit)
-            band = ring_band(pose, pts) if pose is not None else None
+            inner = 0.5 * width * (1 + self.clearance) * self.size
+            radius = inner + BAND_THICKNESS * width - 1.5
+            pose, hand = self._ring_pose(raw_pts, pts, track, fresh, width, offset, angle, radius,
+                                         0.5 * self.band_width * width, t)
+            if pose is not None:
+                width = pose["width"]
+                inner = 0.5 * width * (1 + self.clearance) * self.size
+            band = ring_band(pose, hand) if pose is not None else None
             seen = ring_visibility(band) if band is not None else 0.0
             # Hide the ring when its finger is covered (e.g. hand turned sideways), with a fade.
             # Averaged over a few frames: the first frame after the hand is found is less accurate.
@@ -585,14 +740,23 @@ class RingTracker:
 
             fit = track.last_fit if fit is HOLD else fit  # latest measurement, for display
             if self.debug:
-                draw_debug(frame, pts, pose, fit)
-            if band is not None:
+                draw_debug(frame, hand, pose, fit)
+            dorsal = None
+            if pose is not None:
+                dorsal = self._dorsal(hand, pose["d"], right_img)
+            if pose is not None and self.model is not None and self.renderer is not None:
+                blur = track.pose_filter.velocity * BLUR_EXPOSURE_S
+                self.renderer.render(frame, [ring_render_job(
+                    self.model, pose["centre"], pose["d"], dorsal, inner, 0.5 * width,
+                    self._occluders(hand, pose["unit"]), track.alpha, blur, self.metal)])
+            elif band is not None:
                 draw_ring(frame, band, track.alpha)
             text = f"{label} hand - {self.finger} finger"
             if self.debug:
                 text += f" ({'palm' if palm else 'back'}, ring {seen:.0%} visible, finger {width:.0f}px"
                 text += f", fit {fit['confidence']:.2f})" if fit is not None and fit["ok"] else ")"
-            put_label(frame, text, label_position(pts, w, h, text))
+            if self.show_label or self.debug:
+                put_label(frame, text, label_position(hand, w, h, text))
             edges = None
             if fit is not None:
                 edges = {"ok": fit["ok"], "confidence": round(fit["confidence"], 3), "used": track.fit_used}
@@ -607,12 +771,68 @@ class RingTracker:
                          "finger": self.finger, "ring_visible": round(seen, 3),
                          "hand_in_view": in_view, "finger_width_px": round(width, 1),
                          "ring_centre_px": np.round(pose["centre"][:2], 1).tolist() if pose else None,
+                         "ring_axis": np.round(pose["d"], 3).tolist() if pose else None,
+                         "ring_up": np.round(dorsal, 3).tolist() if dorsal is not None else None,
+                         "ring_model": self.model.name if self.model is not None else "lines",
+                         "ring_alpha": round(float(track.alpha), 3),
+                         "speed_px_s": round(float(np.hypot(*track.pose_filter.velocity)), 1),
                          "edge_fit": edges, "landmarks_px": np.round(pts, 1).tolist(),
                          "landmarks_raw_px": np.round(raw_pts, 1).tolist()})
         return info
 
     def close(self):
         self.detector.close()
+
+
+_RENDERER = None
+_RENDERER_ERROR = None
+_RENDERER_LOCK = threading.Lock()
+
+
+def get_renderer():
+    """The shared 3D ring renderer (one OpenGL context for every tracker), or None when OpenGL 3.3
+    or moderngl is not available - rings are then drawn with lines."""
+    global _RENDERER, _RENDERER_ERROR
+    with _RENDERER_LOCK:
+        if _RENDERER is None and _RENDERER_ERROR is None:
+            try:
+                import ring_render
+                _RENDERER = ring_render.RingRenderer()
+            except Exception as e:  # noqa: BLE001 - any failure means: no 3D rings
+                _RENDERER_ERROR = str(e)
+                print(f"3D rings are not available ({e}); drawing rings with lines.")
+        return _RENDERER
+
+
+def ring_render_job(model, centre, axis, up, inner_radius, finger_radius, occluders, alpha, blur, metal):
+    import ring_render
+    return ring_render.RingJob(model=model, centre=np.asarray(centre, float), axis=np.asarray(axis, float),
+                               up=np.asarray(up, float), scale=float(inner_radius),
+                               finger_radius=float(finger_radius), occluders=occluders, alpha=float(alpha),
+                               velocity=tuple(float(v) for v in blur), metal=metal)
+
+
+def available_models(folder=RING_MODELS_DIR):
+    """Ring model files that can be tried on."""
+    return ring_model.list_models(folder)
+
+
+def choose_model(spec, models):
+    """Index into models + [None] for --model: 'auto' (the first model), 'lines' (None, the line
+    ring), a file path, or a file name (or part of one) in ring_models/."""
+    if spec == "lines" or not models and spec == "auto":
+        return len(models)
+    if spec == "auto":
+        return 0
+    if os.path.isfile(spec):
+        models.append(os.path.abspath(spec))
+        return len(models) - 1
+    key = spec.lower()
+    for i, m in enumerate(models):
+        if key in os.path.basename(m).lower() or key in ring_model.pretty_name(m).lower():
+            return i
+    raise SystemExit(f"No ring model matching '{spec}' in {RING_MODELS_DIR}. "
+                     f"Models: {', '.join(os.path.basename(m) for m in models) or 'none'}")
 
 
 @contextlib.contextmanager
@@ -823,8 +1043,10 @@ def panel_lines(tracker, info, fps):
     lines.append("Whole hand in view: " + ("-" if not info else "yes" if all(i["hand_in_view"] for i in info)
                                            else "NO - move your hand back"))
     lines.append(f"Speed: {fps:.0f} FPS")
-    lines += ["Keys: e snap  f fill  [ ] position  - = size  1-5 finger",
-              "      r rotate  h swap L/R  d debug  s save  q quit"]
+    ring = tracker.model.name if tracker.model is not None else "line ring"
+    lines.append(f"Ring: {ring}" + (f" in {tracker.metal.lower()}" if tracker.model is not None and tracker.metal else ""))
+    lines += ["Keys: m ring  c metal  e snap  f fill  [ ] position  - = size",
+              "      1-5 finger  r rotate  h swap L/R  d debug  s save  q quit"]
     return lines
 
 
@@ -856,8 +1078,9 @@ def main():
     ap.add_argument("--list-cameras", action="store_true", help="list working cameras and exit")
     ap.add_argument("--no-mirror", action="store_true",
                     help="don't mirror the view (e.g. rear camera looking at the hand, video file)")
-    ap.add_argument("--rotate", type=int, choices=(0, 90, 180, 270), default=0,
-                    help="rotate the camera image clockwise; phone streams are often sideways (key: r)")
+    ap.add_argument("--rotate", type=int, choices=(0, 90, 180, 270), default=None,
+                    help=f"rotate the camera image clockwise (key: r); default {PHONE_ROTATION} for phone "
+                         "stream URLs, which arrive sideways from a phone held upright, 0 otherwise")
     ap.add_argument("--swap-hands", action="store_true",
                     help="swap Left/Right, for camera apps that already mirror their image (key: h)")
     ap.add_argument("--hands", type=int, choices=(1, 2), default=1,
@@ -878,6 +1101,11 @@ def main():
     ap.add_argument("--fill", action="store_true",
                     help="fill the window and crop the edges, instead of showing the whole frame (key: f)")
     ap.add_argument("--no-controls", action="store_true", help="don't open the Ring Controls slider panel")
+    ap.add_argument("--model", default="auto",
+                    help="3D ring to try on: a file in ring_models/ (name or part of it), a model file path, "
+                         "'lines' for the flat line ring, or 'auto' (default: the first model) (key: m)")
+    ap.add_argument("--metal", choices=["as-designed", *[m.lower().replace(" ", "-") for m in ring_model.METALS]],
+                    default="as-designed", help="metal colour of the ring's metal parts (key: c)")
     args = ap.parse_args()
 
     if args.list_cameras:
@@ -893,6 +1121,14 @@ def main():
                           swap_hands=args.swap_hands)
     tracker.finger, tracker.position, tracker.size = args.finger, args.ring_pos, args.ring_size
     tracker.snap, tracker.clearance, tracker.band_width = not args.no_snap, args.loose_fit, args.band_width
+    models = available_models()
+    ring_i = choose_model(args.model, models)
+    rings = models + [None]                      # key m cycles through these; None = line ring
+    if rings[ring_i] is not None and not tracker.set_model(rings[ring_i]):
+        ring_i, rings = 0, [None]               # no OpenGL: line ring only
+    metals = [None, *ring_model.METALS]
+    metal_i = next((i for i, m in enumerate(metals) if m and m.lower().replace(" ", "-") == args.metal), 0)
+    tracker.metal = metals[metal_i]
     view = SimpleNamespace(fill=args.fill)
     cv.namedWindow(WINDOW, cv.WINDOW_NORMAL | cv.WINDOW_FREERATIO)  # resizable; compose_view keeps the aspect
     controls = None if args.no_controls else Controls([
@@ -900,6 +1136,8 @@ def main():
         ("Size %", tracker, "size", 50, 200, 100), ("Loose %", tracker, "clearance", 0, 15, 100),
         ("Band %", tracker, "band_width", 10, 50, 100), ("Fill view", view, "fill", 0, 1, 1)])
     window_size = None  # size the video window was last given automatically
+    if args.rotate is None:
+        args.rotate = PHONE_ROTATION if "://" in args.source else 0
     rotation, save_next = args.rotate, False
     fps, prev = 0.0, time.monotonic()
 
@@ -923,7 +1161,9 @@ def main():
                     "swap_hands": tracker.swap_hands, "finger": tracker.finger,
                     "ring_pos": tracker.position, "ring_size": tracker.size, "snap": tracker.snap,
                     "loose_fit": tracker.clearance, "band_width": tracker.band_width,
-                    "learned_finger_width_ratio": tracker.k.get(tracker.finger)})
+                    "learned_finger_width_ratio": tracker.k.get(tracker.finger),
+                    "ring_model": tracker.model.path if tracker.model is not None else None,
+                    "metal": tracker.metal})
                 save_next = False
 
             now = time.monotonic()
@@ -947,7 +1187,8 @@ def main():
             hands = ", ".join(f"{i['hand']} hand" for i in info) or "no hand detected"
             draw_bar(display, f"FPS {fps:4.1f} | {hands} | {tracker.finger} finger | snap "
                               f"{'on' if tracker.snap else 'off'} | ring at {tracker.position:.2f} size "
-                              f"{tracker.size:.2f} | rotate {rotation}")
+                              f"{tracker.size:.2f} | rotate {rotation} | "
+                              f"{tracker.model.name if tracker.model is not None else 'line ring'}")
             if any(not i["hand_in_view"] for i in info):
                 draw_bar(display, VIEW_HINT, row=1, color=(0, 215, 255))
             draw_bar(display, KEYS_HELP, top=False)
@@ -961,6 +1202,12 @@ def main():
                 tracker.finger = FINGER_KEYS[key]
             elif key == ord("d"):
                 tracker.debug = not tracker.debug
+            elif key == ord("m"):
+                ring_i = (ring_i + 1) % len(rings)
+                tracker.set_model(rings[ring_i])
+            elif key == ord("c"):
+                metal_i = (metal_i + 1) % len(metals)
+                tracker.metal = metals[metal_i]
             elif key == ord("e"):
                 tracker.snap = not tracker.snap
             elif key == ord("f"):
@@ -988,7 +1235,9 @@ def main():
               + ("" if tracker.snap else " --no-snap") + (" --fill" if view.fill else "")
               + (f" --loose-fit {tracker.clearance:.2f}" if round(tracker.clearance, 2) != CLEARANCE else "")
               + (f" --band-width {tracker.band_width:.2f}" if round(tracker.band_width, 2) != BAND_WIDTH else "")
-              + (" --no-controls" if args.no_controls else ""))
+              + (" --no-controls" if args.no_controls else "")
+              + (f' --model "{os.path.basename(tracker.model.path)}"' if tracker.model is not None else " --model lines")
+              + (f" --metal {tracker.metal.lower().replace(' ', '-')}" if tracker.metal else ""))
 
 
 if __name__ == "__main__":
